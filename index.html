@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Flight Display</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Flights">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  canvas { display: block; cursor: none; touch-action: manipulation; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #help {
+    position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+    color: #888; font-size: 13px; background: rgba(20,20,20,.85); padding: 6px 12px;
+    border-radius: 6px; transition: opacity .6s; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="led"></canvas>
+<div id="help">Tippen = nächstes Flugzeug · Lang drücken = Demo an/aus<br>Tastatur: F = Vollbild · D = Demo · N = nächstes</div>
+
+<script>
+/* ================= Einstellungen ================= */
+// Standort: hier eintragen ODER per URL: flight-display.html?lat=51.45&lon=7.01
+const params   = new URLSearchParams(location.search);
+let LAT = parseFloat(params.get("lat") ?? 51.4556);   // Fallback: Essen
+let LON = parseFloat(params.get("lon") ?? 7.0116);
+// Ohne lat/lon in der URL wird der GPS-/WLAN-Standort des Geräts verwendet (braucht https)
+const USE_GEO = !params.has("lat") && "geolocation" in navigator;
+const RADIUS_NM = parseFloat(params.get("r") ?? 15);         // Suchradius in Seemeilen (15 ≈ 28 km)
+const POLL_MS  = 10000;                                      // alle 10 s neue Daten
+const COLS = 160, ROWS = 96;                                 // Auflösung der "LED-Matrix"
+const COLORS = { white: "#ebebff", amber: "#ffaa1e", green: "#3ce65a", off: "#16161a" };
+/* ================================================= */
+
+let demo = params.get("demo") === "1";
+let flights = [];        // alle Flugzeuge in der Nähe, sortiert nach Entfernung
+let pick = 0;            // welches davon angezeigt wird (Taste N)
+let status = "Lade Daten …";
+const routeCache = {};
+
+/* ---------- Daten ---------- */
+function distKm(lat1, lon1, lat2, lon2) {
+  const r = Math.PI / 180, dp = (lat2 - lat1) * r, dl = (lon2 - lon1) * r;
+  const a = Math.sin(dp/2)**2 + Math.cos(lat1*r) * Math.cos(lat2*r) * Math.sin(dl/2)**2;
+  return 6371 * 2 * Math.asin(Math.sqrt(a));
+}
+
+async function lookupRoute(cs) {
+  if (cs in routeCache) return routeCache[cs];
+  let res = { route: null, airline: null };
+  try {
+    const r = await fetch(`https://api.adsbdb.com/v0/callsign/${cs}`);
+    if (r.ok) {
+      const fr = (await r.json()).response.flightroute;
+      res = { route: `${fr.origin.iata_code}-${fr.destination.iata_code}`, airline: fr.airline?.name ?? null };
+    }
+  } catch (e) { /* Route unbekannt */ }
+  return (routeCache[cs] = res);
+}
+
+async function update() {
+  if (demo) { setDemo(); return; }
+  try {
+    const r = await fetch(`https://api.adsb.lol/v2/lat/${LAT}/lon/${LON}/dist/${RADIUS_NM}`);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const ac = (await r.json()).ac ?? [];
+    const list = ac
+      .filter(a => (a.flight ?? "").trim() && a.lat != null && a.alt_baro != null && a.alt_baro !== "ground")
+      .map(a => ({
+        callsign: a.flight.trim(),
+        type: a.desc || a.t || "?",
+        altFt: typeof a.alt_baro === "number" ? a.alt_baro : null,
+        kmh: Math.round((a.gs ?? 0) * 1.852),
+        km: distKm(LAT, LON, a.lat, a.lon),
+      }))
+      .sort((a, b) => a.km - b.km);
+    // Routen nur für die angezeigten Kandidaten nachschlagen
+    for (const f of list.slice(0, 5)) Object.assign(f, await lookupRoute(f.callsign));
+    flights = list;
+    if (pick >= flights.length) pick = 0;
+    status = flights.length ? "" : "Keine Flugzeuge|in der Naehe";
+  } catch (e) {
+    console.error(e);
+    status = "Keine Verbindung|D = Demo-Modus";
+  }
+  draw();
+}
+
+function setDemo() {
+  flights = [
+    { callsign: "DLH4AB", route: "DUS-MUC", airline: "Lufthansa", type: "A320neo", altFt: 11275, kmh: 742, km: 6.4 },
+    { callsign: "EWG9KM", route: "DUS-PMI", airline: "Eurowings", type: "A320", altFt: 24100, kmh: 810, km: 14.9 },
+    { callsign: "UAL1870", route: "SFO-IAD", airline: "United", type: "737 MAX 9", altFt: 36000, kmh: 890, km: 22.1 },
+  ];
+  status = "";
+  draw();
+}
+
+/* ---------- Darstellung ---------- */
+const canvas = document.getElementById("led");
+const ctx = canvas.getContext("2d");
+const low = document.createElement("canvas");          // kleine Matrix-Fläche
+low.width = COLS; low.height = ROWS;
+const lctx = low.getContext("2d", { willReadFrequently: true });
+
+function buildLines() {
+  const f = flights[pick];
+  if (!f) return status.split("|").map((t, i) => [t, i ? COLORS.green : COLORS.amber, "small"]);
+  const alt = f.altFt != null ? f.altFt.toLocaleString("de-DE") + " ft" : "?";
+  return [
+    [f.callsign, COLORS.white, "big"],
+    [f.route ?? "Route unbekannt", f.route ? COLORS.amber : "#555", "big"],
+    [String(f.type).slice(0, 14), COLORS.white, "big"],
+    [`${alt}  ${f.kmh} km/h`, COLORS.green, "small"],
+    [`${f.km.toFixed(1).replace(".", ",")} km entfernt`, COLORS.green, "small"],
+  ];
+}
+
+function draw() {
+  // 1) Text klein auf die Matrix zeichnen
+  lctx.fillStyle = "#000"; lctx.fillRect(0, 0, COLS, ROWS);
+  lctx.textBaseline = "top";
+  let y = 2;
+  for (const [text, color, size] of buildLines()) {
+    const px = size === "big" ? 19 : 13;
+    lctx.font = `bold ${px}px Arial, Helvetica, sans-serif`;
+    lctx.fillStyle = color;
+    lctx.fillText(text, 3, y);
+    y += px + (size === "big" ? 1 : 2);
+  }
+  lctx.fillStyle = COLORS.green;                                // Leiste unten
+  lctx.fillRect(3, ROWS - 3, COLS - 6, 1);
+  if (flights.length > 1) {                                     // Punkte: welches Flugzeug
+    for (let i = 0; i < Math.min(flights.length, 8); i++) {
+      lctx.fillStyle = i === pick ? COLORS.white : "#444";
+      lctx.fillRect(COLS - 5 - (Math.min(flights.length, 8) - 1 - i) * 3, 3, 2, 2);
+    }
+  }
+
+  // 2) Jedes Matrix-Pixel als runde LED hochskalieren
+  const data = lctx.getImageData(0, 0, COLS, ROWS).data;
+  const pitch = canvas.width / COLS, rad = pitch * 0.42;
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (let gy = 0; gy < ROWS; gy++) {
+    for (let gx = 0; gx < COLS; gx++) {
+      const i = (gy * COLS + gx) * 4;
+      const lit = data[i] + data[i+1] + data[i+2] > 200;          // harte Schwelle = echte Pixel
+      ctx.fillStyle = lit ? `rgb(${data[i]},${data[i+1]},${data[i+2]})` : COLORS.off;
+      ctx.beginPath();
+      ctx.arc(gx * pitch + pitch/2, gy * pitch + pitch/2, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function resize() {
+  // Fenster füllen, Seitenverhältnis 5:3 (= 800x480) beibehalten
+  const scale = Math.min(innerWidth / COLS, innerHeight / ROWS);
+  canvas.width = Math.floor(COLS * scale);
+  canvas.height = Math.floor(ROWS * scale);
+  draw();
+}
+
+/* ---------- Bedienung ---------- */
+addEventListener("resize", resize);
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (k === "d") toggleDemo();
+  if (k === "n" && flights.length) { pick = (pick + 1) % flights.length; draw(); }
+});
+// Touch: kurz tippen = nächstes Flugzeug, lang drücken = Demo an/aus
+let pressTimer = null, longPress = false;
+canvas.addEventListener("pointerdown", () => {
+  longPress = false;
+  pressTimer = setTimeout(() => { longPress = true; toggleDemo(); }, 700);
+});
+canvas.addEventListener("pointerup", () => {
+  clearTimeout(pressTimer);
+  if (!longPress && flights.length) { pick = (pick + 1) % flights.length; draw(); }
+  keepAwake();
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+// Bildschirm nicht ausgehen lassen (iPad/Chrome, falls unterstützt)
+let wakeLock = null;
+async function keepAwake() {
+  try { if (!wakeLock && navigator.wakeLock) { wakeLock = await navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => wakeLock = null); } } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") keepAwake(); });
+setTimeout(() => document.getElementById("help").style.opacity = 0, 5000);
+
+function toggleDemo() { demo = !demo; pick = 0; flights = []; status = "Lade Daten …"; draw(); update(); }
+
+resize();
+keepAwake();
+if (USE_GEO) {
+  status = "Suche Standort …"; draw();
+  navigator.geolocation.getCurrentPosition(
+    pos => { LAT = pos.coords.latitude; LON = pos.coords.longitude; update(); },
+    ()  => update(),                       // abgelehnt -> Fallback-Standort
+    { timeout: 8000, maximumAge: 3600000 });
+} else {
+  update();
+}
+setInterval(update, POLL_MS);
+</script>
+</body>
+</html>
