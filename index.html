@@ -11,204 +11,600 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
   body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
-  canvas { display: block; cursor: none; touch-action: manipulation; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-  #help {
-    position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
-    color: #888; font-size: 13px; background: rgba(20,20,20,.85); padding: 6px 12px;
-    border-radius: 6px; transition: opacity .6s; pointer-events: none;
+  canvas { display: block; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body.idle, body.idle canvas { cursor: none; }
+  #bar {
+    position: fixed; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    display: flex; gap: 8px; padding: 8px; border-radius: 16px; width: max-content; max-width: calc(100vw - 24px);
+    background: rgba(18,18,22,.9); box-shadow: 0 6px 24px rgba(0,0,0,.6);
+    transition: opacity .4s; flex-wrap: wrap; justify-content: center;
   }
+  body.idle #bar { opacity: 0; pointer-events: none; }
+  #bar button {
+    min-width: 56px; min-height: 52px; padding: 0 16px; border: 0; border-radius: 11px;
+    background: #2a2a31; color: #ddd; font: 600 17px/1 system-ui, sans-serif; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  }
+  #bar button.arrow { font-size: 26px; }
+  #bar button { display: inline-flex; align-items: center; gap: 9px; }
+  #bar .v {
+    font-size: 12px; font-weight: 700; letter-spacing: .02em; padding: 4px 7px; border-radius: 6px;
+    background: #3b3b44; color: #9a9aa6; min-width: 28px; text-align: center;
+  }
+  #bar button.on .v { background: #ffaa1e; color: #111; }
+  #toast {
+    position: fixed; top: max(16px, env(safe-area-inset-top)); left: 50%; transform: translate(-50%, -8px);
+    background: rgba(18,18,22,.92); color: #eee; font: 600 16px/1.2 system-ui, sans-serif;
+    padding: 10px 16px; border-radius: 10px; opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  @media (max-width: 560px) { #bar button { padding: 0 11px; font-size: 15px; } }
+  #bar button:active { transform: scale(.96); }
+  #bar button:focus-visible { outline: 2px solid #ffaa1e; outline-offset: 2px; }
+  #bar .sep { width: 1px; background: #444; margin: 6px 2px; }
 </style>
 </head>
 <body>
 <canvas id="led"></canvas>
-<div id="help">Tippen = nächstes Flugzeug · Lang drücken = Demo an/aus<br>Tastatur: F = Vollbild · D = Demo · N = nächstes</div>
+<div id="bar" role="toolbar" aria-label="Steuerung">
+  <button class="arrow" data-act="prev" title="Vorheriges (←)" aria-label="Vorheriges Flugzeug">‹</button>
+  <button class="arrow" data-act="next" title="Nächstes (→ / N)" aria-label="Nächstes Flugzeug">›</button>
+  <span class="sep"></span>
+  <button data-act="radar" title="Radar-Ansicht (R)">Radar <span class="v"></span></button>
+  <button data-act="calm" title="Ruhig / lebhaft (C)">Modus <span class="v"></span></button>
+  <button data-act="auto" title="Automatisch wechseln (A)">Auto-Wechsel <span class="v"></span></button>
+  <button data-act="demo" title="Demo-Daten (D)">Demo <span class="v"></span></button>
+  <button data-act="full" title="Vollbild (F)">Vollbild <span class="v"></span></button>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
-/* ================= Einstellungen ================= */
-// Standort: hier eintragen ODER per URL: flight-display.html?lat=51.45&lon=7.01
-const params   = new URLSearchParams(location.search);
-let LAT = parseFloat(params.get("lat") ?? 51.4556);   // Fallback: Essen
-let LON = parseFloat(params.get("lon") ?? 7.0116);
-// Ohne lat/lon in der URL wird der GPS-/WLAN-Standort des Geräts verwendet (braucht https)
-const USE_GEO = !params.has("lat") && "geolocation" in navigator;
-const RADIUS_NM = parseFloat(params.get("r") ?? 15);         // Suchradius in Seemeilen (15 ≈ 28 km)
-const POLL_MS  = 10000;                                      // alle 10 s neue Daten
-const COLS = 160, ROWS = 96;                                 // Auflösung der "LED-Matrix"
-const COLORS = { white: "#ebebff", amber: "#ffaa1e", green: "#3ce65a", off: "#16161a" };
-/* ================================================= */
+{
+/* ======================= Einstellungen ======================= */
+const params    = new URLSearchParams(location.search);
+let   LAT       = parseFloat(params.get("lat") ?? 51.4556);   // Fallback: Essen
+let   LON       = parseFloat(params.get("lon") ?? 7.0116);
+const USE_GEO   = !params.has("lat") && "geolocation" in navigator;
+const RADIUS_NM = parseFloat(params.get("r") ?? 15);           // Suchradius (15 NM ≈ 28 km)
+const POLL_MS   = 30000;                                       // Datenabruf alle 30 s
+const ROTATE_MS = 30000;                                       // Auto-Wechsel alle 30 s (falls eingeschaltet)
+const HOLD_MS   = 120000;                                      // manuelle Auswahl bleibt 2 min stehen
+const NIGHT     = { from: 22, to: 7, brightness: 0.45 };       // Nachtmodus: gedimmt
+const DAY_BRIGHTNESS = 0.8;                                    // im ruhigen Modus auch tagsüber etwas gedimmt
+const C = { white: "#ebebff", amber: "#ffaa1e", green: "#3ce65a", red: "#ff3b3b",
+            blue: "#4aa3ff", purple: "#c77dff", grey: "#8a8a99", dim: "#3a7a44", off: "#16161a" };
+/* ============================================================= */
+
+// Lesbare Namen für häufige ICAO-Typcodes; alles andere wird online nachgeschlagen
+const TYPE_NAMES = {
+  A19N:"A319neo", A20N:"A320neo", A21N:"A321neo", A318:"A318", A319:"A319", A320:"A320", A321:"A321",
+  A306:"A300-600", A310:"A310", A332:"A330-200", A333:"A330-300", A339:"A330neo", A343:"A340-300",
+  A346:"A340-600", A359:"A350-900", A35K:"A350-1000", A388:"A380", BCS1:"A220-100", BCS3:"A220-300",
+  B734:"737-400", B737:"737-700", B738:"737-800", B739:"737-900", B37M:"737 MAX 7", B38M:"737 MAX 8",
+  B39M:"737 MAX 9", B744:"747-400", B748:"747-8", B752:"757-200", B762:"767-200", B763:"767-300",
+  B772:"777-200", B77L:"777-200LR", B77W:"777-300ER", B788:"787-8", B789:"787-9", B78X:"787-10",
+  MD11:"MD-11", E190:"Embraer 190", E195:"Embraer 195", E290:"E190-E2", E295:"E195-E2",
+  CRJ7:"CRJ-700", CRJ9:"CRJ-900", DH8D:"Dash 8 Q400", AT45:"ATR 42", AT75:"ATR 72", AT76:"ATR 72-600",
+  C152:"Cessna 152", C172:"Cessna 172", C182:"Cessna 182", P28A:"Piper PA-28", SR22:"Cirrus SR22",
+  DA40:"Diamond DA40", DA42:"Diamond DA42", PC12:"Pilatus PC-12", GLF6:"Gulfstream G650",
+  EC35:"H135 Heli", EC45:"H145 Heli", A400:"A400M Atlas", C130:"C-130 Hercules", EUFI:"Eurofighter",
+};
+// Seltene/besondere Flieger bekommen ein Highlight
+const RARE = new Set(["A388","B748","B744","A346","A343","MD11","A400","C130","C17","A124","AN12","B52","EUFI","A3ST","BLCF"]);
+const EMERGENCY = { "7500": "ENTFUEHRUNG", "7600": "FUNKAUSFALL", "7700": "NOTFALL" };
+const DIRS = ["N","NO","O","SO","S","SW","W","NW"];
 
 let demo = params.get("demo") === "1";
-let flights = [];        // alle Flugzeuge in der Nähe, sortiert nach Entfernung
-let pick = 0;            // welches davon angezeigt wird (Taste N)
+// Ruhiger Modus (Standard): keine Laufschrift, kein Blinken, kein Auto-Wechsel, keine Animationen.
+// Taste C schaltet um; per URL ?calm=0 startet die lebhafte Version.
+let calm = params.get("calm") !== "0";
+let radar = false, autoRotate = !calm;
+let flights = [], pick = 0, lastSwitch = 0, wipeStart = 0, lastManual = -1e9, last = 0;
 let status = "Lade Daten …";
-const routeCache = {};
+const routeCache = {}, infoCache = {};
 
-/* ---------- Daten ---------- */
-function distKm(lat1, lon1, lat2, lon2) {
-  const r = Math.PI / 180, dp = (lat2 - lat1) * r, dl = (lon2 - lon1) * r;
-  const a = Math.sin(dp/2)**2 + Math.cos(lat1*r) * Math.cos(lat2*r) * Math.sin(dl/2)**2;
+/* ---------------- Geo-Helfer ---------------- */
+const rad = d => d * Math.PI / 180;
+function distKm(la1, lo1, la2, lo2) {
+  const a = Math.sin(rad(la2-la1)/2)**2 + Math.cos(rad(la1))*Math.cos(rad(la2))*Math.sin(rad(lo2-lo1)/2)**2;
   return 6371 * 2 * Math.asin(Math.sqrt(a));
+}
+function bearing(la1, lo1, la2, lo2) {
+  const y = Math.sin(rad(lo2-lo1)) * Math.cos(rad(la2));
+  const x = Math.cos(rad(la1))*Math.sin(rad(la2)) - Math.sin(rad(la1))*Math.cos(rad(la2))*Math.cos(rad(lo2-lo1));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+const dirName = deg => DIRS[Math.round(deg / 45) % 8];
+
+/* ---------------- Daten ---------------- */
+// Über server.py geladen (Mac: localhost, iPad: http://IP-des-Macs:8000)? Dann holt der Server die Daten.
+// Wird die Seite woanders gehostet, merkt das der erste Abruf und es geht direkt weiter.
+let VIA_PROXY = location.protocol.startsWith("http");
+const SOURCES = [
+  ["adsb.lol",       (la, lo, d) => `https://api.adsb.lol/v2/lat/${la}/lon/${lo}/dist/${d}`],
+  ["adsb.fi",        (la, lo, d) => `https://opendata.adsb.fi/api/v2/lat/${la}/lon/${lo}/dist/${d}`],
+  ["airplanes.live", (la, lo, d) => `https://api.airplanes.live/v2/point/${la}/${lo}/${d}`],
+];
+let sourceIdx = 0;
+
+async function fetchAircraft() {
+  if (VIA_PROXY) {
+    let r, j;
+    try { r = await fetch(`/api/aircraft?lat=${LAT}&lon=${LON}&dist=${RADIUS_NM}`); j = await r.json(); }
+    catch (e) { r = null; }
+    if (r && (r.ok || r.status === 502)) {
+      if (!r.ok) throw new Error(j.error || "Server " + r.status);
+      return j.ac ?? [];
+    }
+    VIA_PROXY = false;                           // kein server.py -> direkt abrufen
+  }
+  let lastErr;
+  for (let n = 0; n < SOURCES.length; n++) {
+    const i = (sourceIdx + n) % SOURCES.length, [name, url] = SOURCES[i];
+    try {
+      const r = await fetch(url(LAT, LON, RADIUS_NM));
+      if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
+      const j = await r.json();
+      sourceIdx = i;
+      return j.ac ?? j.aircraft ?? [];
+    } catch (e) { lastErr = e instanceof TypeError ? new Error("Blockiert (CORS/Netz)") : e; }
+  }
+  throw lastErr;
 }
 
 async function lookupRoute(cs) {
   if (cs in routeCache) return routeCache[cs];
-  let res = { route: null, airline: null };
+  routeCache[cs] = { route: null, airline: null };
   try {
-    const r = await fetch(`https://api.adsbdb.com/v0/callsign/${cs}`);
+    const r = await fetch(VIA_PROXY ? `/api/route/${encodeURIComponent(cs)}` : `https://api.adsbdb.com/v0/callsign/${cs}`);
     if (r.ok) {
       const fr = (await r.json()).response.flightroute;
-      res = { route: `${fr.origin.iata_code}-${fr.destination.iata_code}`, airline: fr.airline?.name ?? null };
+      const code = ap => ap?.iata_code || ap?.icao_code || null;
+      const from = code(fr.origin), to = code(fr.destination);
+      routeCache[cs] = { route: from && to ? `${from}-${to}` : (from || to),
+                         airline: fr.airline?.name ?? null,
+                         toCity: fr.destination?.municipality ?? null };
     }
-  } catch (e) { /* Route unbekannt */ }
-  return (routeCache[cs] = res);
+  } catch (e) {}
+  return routeCache[cs];
+}
+
+async function lookupType(hex) {
+  if (hex in infoCache) return;
+  infoCache[hex] = null;
+  try {
+    const r = await fetch(VIA_PROXY ? `/api/aircraft-info/${hex}` : `https://api.adsbdb.com/v0/aircraft/${hex}`);
+    if (r.ok) {
+      const a = (await r.json()).response.aircraft;
+      const maker = (a.manufacturer || "").replace(/^the\s+/i, "").split(/\s+/)[0];
+      infoCache[hex] = [maker, a.type].filter(Boolean).join(" ") || null;
+    }
+  } catch (e) {}
+}
+
+function toFlight(a) {
+  const t = a.t || "";
+  const emerg = EMERGENCY[a.squawk] || (a.emergency && a.emergency !== "none" ? "NOTFALL" : null);
+  return {
+    hex: a.hex, callsign: a.flight.trim(), reg: a.r || null, t,
+    altFt: typeof a.alt_baro === "number" ? a.alt_baro : null,
+    vrate: a.baro_rate ?? a.geom_rate ?? 0,
+    kmh: Math.round((a.gs ?? 0) * 1.852),
+    km: distKm(LAT, LON, a.lat, a.lon),
+    brg: bearing(LAT, LON, a.lat, a.lon),
+    lat: a.lat, lon: a.lon, squawk: a.squawk || null,
+    emerg, mil: !!(a.dbFlags & 1), rare: RARE.has(t),
+  };
 }
 
 async function update() {
-  if (demo) { setDemo(); return; }
+  if (demo) return setDemo();
   try {
-    const r = await fetch(`https://api.adsb.lol/v2/lat/${LAT}/lon/${LON}/dist/${RADIUS_NM}`);
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const ac = (await r.json()).ac ?? [];
-    const list = ac
-      .filter(a => (a.flight ?? "").trim() && a.lat != null && a.alt_baro != null && a.alt_baro !== "ground")
-      .map(a => ({
-        callsign: a.flight.trim(),
-        type: a.desc || a.t || "?",
-        altFt: typeof a.alt_baro === "number" ? a.alt_baro : null,
-        kmh: Math.round((a.gs ?? 0) * 1.852),
-        km: distKm(LAT, LON, a.lat, a.lon),
-      }))
-      .sort((a, b) => a.km - b.km);
-    // Routen nur für die angezeigten Kandidaten nachschlagen
-    for (const f of list.slice(0, 5)) Object.assign(f, await lookupRoute(f.callsign));
-    flights = list;
-    if (pick >= flights.length) pick = 0;
-    status = flights.length ? "" : "Keine Flugzeuge|in der Naehe";
+    const ac = await fetchAircraft();
+    const keep = flights[pick]?.hex;
+    flights = ac.filter(a => (a.flight ?? "").trim() && a.lat != null && a.alt_baro != null && a.alt_baro !== "ground")
+                .map(toFlight)
+                .sort((a, b) => (!!b.emerg - !!a.emerg) || a.km - b.km);   // Notfälle zuerst
+    for (const f of flights.slice(0, 6)) Object.assign(f, await lookupRoute(f.callsign));
+    const idx = flights.findIndex(f => f.hex === keep);
+    // Ruhig: nach HOLD_MS ohne Eingabe wieder das nächstgelegene Flugzeug zeigen
+    if (calm && performance.now() - lastManual > HOLD_MS) pick = 0;
+    else if (idx >= 0) pick = idx; else { pick = 0; wipeStart = performance.now(); }
+    status = "";
   } catch (e) {
     console.error(e);
-    status = "Keine Verbindung|D = Demo-Modus";
+    flights = [];
+    status = `Keine Verbindung|${String(e.message).slice(0, 22)}|D = Demo-Modus`;
   }
-  draw();
 }
 
 function setDemo() {
+  const mk = (o, dLat, dLon) => ({ ...o, lat: LAT + dLat, lon: LON + dLon,
+    km: distKm(LAT, LON, LAT + dLat, LON + dLon), brg: bearing(LAT, LON, LAT + dLat, LON + dLon) });
   flights = [
-    { callsign: "DLH4AB", route: "DUS-MUC", airline: "Lufthansa", type: "A320neo", altFt: 11275, kmh: 742, km: 6.4 },
-    { callsign: "EWG9KM", route: "DUS-PMI", airline: "Eurowings", type: "A320", altFt: 24100, kmh: 810, km: 14.9 },
-    { callsign: "UAL1870", route: "SFO-IAD", airline: "United", type: "737 MAX 9", altFt: 36000, kmh: 890, km: 22.1 },
-  ];
-  status = "";
-  draw();
+    mk({ hex: "d1", callsign: "DLH4AB", route: "DUS-MUC", airline: "Lufthansa", toCity: "Muenchen", t: "A20N", reg: "D-AINK", altFt: 11275, vrate: 1800, kmh: 742, squawk: "1000" }, 0.04, 0.06),
+    mk({ hex: "d2", callsign: "UAE56", route: "DUS-DXB", airline: "Emirates", toCity: "Dubai", t: "A388", reg: "A6-EUA", altFt: 24100, vrate: 0, kmh: 810, squawk: "1000", rare: true }, -0.1, 0.12),
+    mk({ hex: "d3", callsign: "GAF682", route: null, airline: "German Air Force", t: "A400", reg: "54+08", altFt: 9000, vrate: -900, kmh: 520, squawk: "3401", mil: true, rare: true }, 0.15, -0.1),
+    mk({ hex: "d4", callsign: "DEHCN", route: "EDLN-EDKA", airline: null, t: "P28A", reg: "D-EHCN", altFt: 2500, vrate: 0, kmh: 210, squawk: "7700", emerg: "NOTFALL" }, -0.05, -0.2),
+  ].sort((a, b) => (!!b.emerg - !!a.emerg) || a.km - b.km);
+  pick = 0; status = "";
 }
 
-/* ---------- Darstellung ---------- */
-const canvas = document.getElementById("led");
-const ctx = canvas.getContext("2d");
-const low = document.createElement("canvas");          // kleine Matrix-Fläche
-low.width = COLS; low.height = ROWS;
-const lctx = low.getContext("2d", { willReadFrequently: true });
+/* ---------------- Zeichnen auf die kleine Matrix ---------------- */
+// Die Matrix passt sich dem Bildschirm an: mindestens 160x96 LEDs, breite Displays bekommen mehr
+// Spalten, hohe Displays (Tablet hochkant, Handy) mehr Zeilen und ein eigenes Layout.
+let COLS = 160, ROWS = 96;
+const canvas = document.getElementById("led"), ctx = canvas.getContext("2d");
+const low = document.createElement("canvas");
+const l = low.getContext("2d", { willReadFrequently: true });
+const BIG = "bold 19px Arial, Helvetica, sans-serif", SMALL = "bold 13px Arial, Helvetica, sans-serif";
+const tall = () => ROWS >= 150;                                 // Hochformat-Layout
 
-function buildLines() {
-  const f = flights[pick];
-  if (!f) return status.split("|").map((t, i) => [t, i ? COLORS.green : COLORS.amber, "small"]);
-  const alt = f.altFt != null ? f.altFt.toLocaleString("de-DE") + " ft" : "?";
-  return [
-    [f.callsign, COLORS.white, "big"],
-    [f.route ?? "Route unbekannt", f.route ? COLORS.amber : "#555", "big"],
-    [String(f.type).slice(0, 14), COLORS.white, "big"],
-    [`${alt}  ${f.kmh} km/h`, COLORS.green, "small"],
-    [`${f.km.toFixed(1).replace(".", ",")} km entfernt`, COLORS.green, "small"],
-  ];
-}
+const px = (x, y, c) => { l.fillStyle = c; l.fillRect(Math.round(x), Math.round(y), 1, 1); };
 
-function draw() {
-  // 1) Text klein auf die Matrix zeichnen
-  lctx.fillStyle = "#000"; lctx.fillRect(0, 0, COLS, ROWS);
-  lctx.textBaseline = "top";
-  let y = 2;
-  for (const [text, color, size] of buildLines()) {
-    const px = size === "big" ? 19 : 13;
-    lctx.font = `bold ${px}px Arial, Helvetica, sans-serif`;
-    lctx.fillStyle = color;
-    lctx.fillText(text, 3, y);
-    y += px + (size === "big" ? 1 : 2);
+// Text; bei Überlänge Laufschrift (lebhaft) oder mit „…“ gekürzt (ruhig)
+function text(str, x, y, maxW, color, font, t) {
+  l.font = font; l.fillStyle = color;
+  const w = l.measureText(str).width;
+  l.save(); l.beginPath(); l.rect(x, y - 1, maxW, 24); l.clip();
+  if (w <= maxW) l.fillText(str, x, y);
+  else if (calm || !t) {
+    let s = str;
+    while (s.length > 1 && l.measureText(s + "…").width > maxW) s = s.slice(0, -1);
+    l.fillText(s.trimEnd() + "…", x, y);
+  } else {
+    const period = w + 28, off = Math.floor(Math.max(0, (t / 1000) * 22 % (period + 30) - 30));
+    l.fillText(str, x - off, y); l.fillText(str, x - off + period, y);
   }
-  lctx.fillStyle = COLORS.green;                                // Leiste unten
-  lctx.fillRect(3, ROWS - 3, COLS - 6, 1);
-  if (flights.length > 1) {                                     // Punkte: welches Flugzeug
-    for (let i = 0; i < Math.min(flights.length, 8); i++) {
-      lctx.fillStyle = i === pick ? COLORS.white : "#444";
-      lctx.fillRect(COLS - 5 - (Math.min(flights.length, 8) - 1 - i) * 3, 3, 2, 2);
+  l.restore();
+  return w;
+}
+function centered(str, cy, color, font) {
+  l.font = font; l.fillStyle = color;
+  l.fillText(str, Math.round((COLS - l.measureText(str).width) / 2), cy);
+}
+
+function arrow(x, y, up, color) {          // kleines Steig-/Sinkdreieck
+  for (let r = 0; r < 4; r++) for (let c = -r; c <= r; c++) px(x + 3 + c, up ? y + 2 + r : y + 8 - r, color);
+}
+
+function compass(cx, cy, r, deg, color) {
+  const step = Math.max(3, Math.round(90 / r));
+  for (let a = 0; a < 360; a += step) px(cx + r * Math.sin(rad(a)), cy - r * Math.cos(rad(a)), C.dim);
+  px(cx, cy - r - 2, C.grey); if (r > 20) { px(cx - 1, cy - r - 3, C.grey); px(cx + 1, cy - r - 3, C.grey); }
+  for (let i = 0; i <= r - 2; i++) px(cx + i * Math.sin(rad(deg)), cy - i * Math.cos(rad(deg)), color);
+  const s = r > 20 ? 5 : 3;
+  const hx = cx + (r - 2) * Math.sin(rad(deg)), hy = cy - (r - 2) * Math.cos(rad(deg));
+  l.fillStyle = color; l.fillRect(Math.round(hx - s / 2), Math.round(hy - s / 2), s, s);
+}
+
+function bottomBar(t, color) {
+  const frac = !calm && autoRotate && flights.length > 1 ? Math.min(1, (t - lastSwitch) / ROTATE_MS) : 1;
+  if (calm) color = C.dim;
+  l.fillStyle = C.dim; l.fillRect(3, ROWS - 3, COLS - 6, 1);
+  l.fillStyle = color; l.fillRect(3, ROWS - 3, Math.round((COLS - 6) * frac), 1);
+}
+
+function pageDots() {
+  const n = Math.min(flights.length, 10);
+  if (n < 2) return;
+  for (let i = 0; i < n; i++) {
+    l.fillStyle = i === pick % n ? C.white : "#555";
+    l.fillRect(COLS - 4 - (n - 1 - i) * 3, 2, 2, 2);
+  }
+}
+
+function drawFlight(f, t) {
+  const blink = calm || Math.floor(t / 500) % 2 === 0;
+  const accent = f.emerg ? C.red : f.mil ? C.blue : f.rare ? C.purple : C.amber;
+  const T = tall();
+  const W = T ? COLS - 6 : COLS - 44;                           // rechts Platz für den Kompass
+  const oy = T ? 4 : Math.floor((ROWS - 96) / 2);               // Inhalt vertikal mittig
+
+  text(f.callsign, 3, oy + 2, W - (T ? 30 : 0), C.white, BIG, t);
+  text(f.route ?? "Route unbekannt", 3, oy + 22, W, f.route ? accent : "#555", BIG, t);
+  text(TYPE_NAMES[f.t] || infoCache[f.hex] || f.t || "?", 3, oy + 42, W, C.white, BIG, t);
+  if (!TYPE_NAMES[f.t] && f.hex && !(f.hex in infoCache) && !demo) lookupType(f.hex);
+
+  const alt = f.altFt != null ? f.altFt.toLocaleString("de-DE") + " ft" : "? ft";
+  let x = 3 + text(alt, 3, oy + 63, 80, C.green, SMALL, 0) + 3;
+  if (Math.abs(f.vrate) > 300) { arrow(x, oy + 63, f.vrate > 0, f.vrate > 0 ? C.green : C.amber); x += 10; }
+  text(`${f.kmh} km/h`, x + 3, oy + 63, COLS - x - 6, C.green, SMALL, 0);
+
+  const parts = [];
+  if (f.emerg) parts.push(`${f.emerg} ${f.squawk ?? ""}`.trim());
+  if (f.mil) parts.push("MILITAER");
+  if (f.rare && !f.mil) parts.push("SELTENER GAST");
+  if (f.airline) parts.push(f.airline);
+  if (f.toCity) parts.push(`nach ${f.toCity}`);
+  if (f.reg) parts.push(f.reg);
+  const where = `${f.km.toFixed(1).replace(".", ",")} km ${dirName(f.brg)}`;
+  if (calm) parts.splice(f.emerg ? 1 : 0, 0, where); else parts.push(where);
+  text(parts.join("  ·  "), 3, oy + 78, COLS - 6, f.emerg ? C.red : C.green, SMALL, t);
+
+  // Kompass: in welcher Richtung das Flugzeug von dir aus ist
+  if (T) {                                                       // hochkant: groß unter dem Text
+    const top = oy + 100, h = ROWS - top - 8;
+    const r = Math.floor(Math.min(COLS / 2 - 12, (h - 20) / 2));
+    if (r >= 10) {
+      const cy = top + Math.floor((h - 20) / 2) + 2;
+      compass(Math.floor(COLS / 2), cy, r, f.brg, accent);
+      centered(`${dirName(f.brg)}  ·  ${f.km.toFixed(1).replace(".", ",")} km`, cy + r + 6, C.grey, SMALL);
     }
+  } else {
+    const cx = COLS - 20;
+    compass(cx, oy + 28, 11, f.brg, accent);
+    l.font = SMALL; l.fillStyle = C.grey;
+    const d = dirName(f.brg); l.fillText(d, cx - Math.round(l.measureText(d).width / 2), oy + 43);
   }
 
-  // 2) Jedes Matrix-Pixel als runde LED hochskalieren
-  const data = lctx.getImageData(0, 0, COLS, ROWS).data;
-  const pitch = canvas.width / COLS, rad = pitch * 0.42;
-  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  for (let gy = 0; gy < ROWS; gy++) {
-    for (let gx = 0; gx < COLS; gx++) {
-      const i = (gy * COLS + gx) * 4;
-      const lit = data[i] + data[i+1] + data[i+2] > 200;          // harte Schwelle = echte Pixel
-      ctx.fillStyle = lit ? `rgb(${data[i]},${data[i+1]},${data[i+2]})` : COLORS.off;
-      ctx.beginPath();
-      ctx.arc(gx * pitch + pitch/2, gy * pitch + pitch/2, rad, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
+  if (f.emerg && blink) { l.strokeStyle = C.red; l.lineWidth = 1; l.strokeRect(0.5, 0.5, COLS - 1, ROWS - 1); }
+  pageDots();
+  bottomBar(t, accent);
 }
 
+function drawRadar(t) {
+  const T = tall();
+  const R = T ? Math.floor(COLS / 2) - 8 : Math.floor(ROWS / 2) - 5;
+  const cx = T ? Math.floor(COLS / 2) : R + 5, cy = T ? R + 14 : Math.floor(ROWS / 2);
+  const scale = R / (RADIUS_NM * 1.852);
+  for (const rr of [R, R / 2]) {
+    const step = Math.max(2, Math.round((rr === R ? 130 : 260) / rr));
+    for (let a = 0; a < 360; a += step) px(cx + rr * Math.sin(rad(a)), cy - rr * Math.cos(rad(a)), C.dim);
+  }
+  for (let i = -R; i <= R; i += 3) { px(cx + i, cy, "#2f5f37"); px(cx, cy + i, "#2f5f37"); }
+  const sweep = (t / 4000 * 360) % 360;
+  if (!calm) for (let k = 0; k < 3; k++) for (let i = 2; i < R; i++) {
+    const a = rad(sweep - k * 3);
+    px(cx + i * Math.sin(a), cy - i * Math.cos(a), k ? "#2f8f3f" : C.green);
+  }
+  l.font = SMALL; l.fillStyle = C.grey; l.fillText("N", cx - 4, Math.max(0, cy - R - 13));
+  px(cx, cy, C.white);
+
+  const blink = calm || Math.floor(t / 400) % 2 === 0;
+  flights.forEach((f, i) => {
+    const kmE = distKm(LAT, LON, LAT, f.lon) * Math.sign(f.lon - LON);
+    const kmN = distKm(LAT, LON, f.lat, LON) * Math.sign(f.lat - LAT);
+    const x = cx + kmE * scale, y = cy - kmN * scale;
+    if (Math.hypot(x - cx, y - cy) > R + 1) return;
+    const c = f.emerg ? (blink ? C.red : C.off) : i === pick ? C.white : f.mil ? C.blue : f.rare ? C.purple : C.amber;
+    const s = (R > 60 ? 3 : 2) + (i === pick);
+    l.fillStyle = c; l.fillRect(Math.round(x - s / 2), Math.round(y - s / 2), s, s);
+  });
+
+  // Liste: rechts neben dem Radar (quer) oder darunter (hochkant)
+  const lx = T ? 3 : cx + R + 8, ly = T ? cy + R + 6 : 2;
+  const lw = COLS - lx - 3, rows = Math.floor((ROWS - ly - 18) / 15);
+  if (lw < 40 || rows < 1) return;
+  text(`${flights.length} Flieger`, lx, ly, lw, C.grey, SMALL, 0);
+  const wide = lw > 110;                                         // Platz für Entfernung daneben?
+  flights.slice(0, rows).forEach((f, i) => {
+    const c = f.emerg ? C.red : i === pick ? C.white : C.amber;
+    text(f.callsign, lx, ly + 16 + i * 15, wide ? lw - 50 : lw, c, SMALL, 0);
+    if (wide) { const d = `${f.km.toFixed(0)} km`; l.font = SMALL; l.fillStyle = C.grey;
+                l.fillText(d, lx + lw - l.measureText(d).width, ly + 16 + i * 15); }
+  });
+}
+
+function drawClock(t) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0"), mm = String(now.getMinutes()).padStart(2, "0");
+  const size = Math.min(Math.floor(COLS / 3.4), Math.floor(ROWS / 2.2), 80);
+  const y0 = Math.floor((ROWS - size - 40) / 2);
+  l.font = `bold ${size}px Arial, Helvetica, sans-serif`; l.fillStyle = C.amber;
+  const wH = l.measureText(hh).width, wC = l.measureText(":").width, wM = l.measureText(mm).width;
+  const x0 = Math.round((COLS - wH - wC - wM) / 2);
+  l.fillText(hh, x0, y0);
+  if (calm || Math.floor(t / 1000) % 2 === 0) l.fillText(":", x0 + wH, y0 - Math.round(size / 20));
+  l.fillText(mm, x0 + wH + wC, y0);
+  const date = now.toLocaleDateString("de-DE", { weekday: "short", day: "2-digit", month: "2-digit" });
+  centered(date, y0 + size + 6, C.white, SMALL);
+  text("Gerade keine Flugzeuge in der Naehe – der Himmel ist frei", 3, Math.min(ROWS - 18, y0 + size + 26), COLS - 6, C.green, SMALL, t);
+}
+
+function drawStatus() {
+  const lines = status.split("|"), oy = Math.floor((ROWS - lines.length * 18) / 2);
+  lines.forEach((s, i) => text(s, 3, oy + i * 18, COLS - 6, [C.amber, C.white, C.green][i] ?? C.green, SMALL, 0));
+}
+
+function compose(t) {
+  l.textBaseline = "top";
+  l.fillStyle = "#000"; l.fillRect(0, 0, COLS, ROWS);
+  if (status) drawStatus();
+  else if (!flights.length) drawClock(t);
+  else if (radar) drawRadar(t);
+  else drawFlight(flights[pick], t);
+}
+
+/* ---------------- Matrix -> runde LEDs ---------------- */
+let bg = null, pitch = 1;
 function resize() {
-  // Fenster füllen, Seitenverhältnis 5:3 (= 800x480) beibehalten
-  const scale = Math.min(innerWidth / COLS, innerHeight / ROWS);
-  canvas.width = Math.floor(COLS * scale);
-  canvas.height = Math.floor(ROWS * scale);
-  draw();
+  const vw = innerWidth, vh = innerHeight, aspect = vw / vh;
+  if (aspect >= 160 / 96) { ROWS = 96; COLS = Math.min(320, Math.round(96 * aspect)); }
+  else { COLS = 160; ROWS = Math.min(400, Math.round(160 / aspect)); }
+  low.width = COLS; low.height = ROWS;
+
+  const s = Math.min(vw / COLS, vh / ROWS), dpr = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.style.width = Math.floor(COLS * s) + "px"; canvas.style.height = Math.floor(ROWS * s) + "px";
+  canvas.width = Math.floor(COLS * s * dpr); canvas.height = Math.floor(ROWS * s * dpr);   // scharf auf Retina
+  pitch = canvas.width / COLS;
+
+  bg = document.createElement("canvas"); bg.width = canvas.width; bg.height = canvas.height;
+  const b = bg.getContext("2d");                                // ausgeschaltete LEDs einmal vorzeichnen
+  b.fillStyle = "#000"; b.fillRect(0, 0, bg.width, bg.height); b.fillStyle = C.off;
+  const p = new Path2D(), r = pitch * 0.42;
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    p.moveTo(x * pitch + pitch / 2 + r, y * pitch + pitch / 2);
+    p.arc(x * pitch + pitch / 2, y * pitch + pitch / 2, r, 0, 7);
+  }
+  b.fill(p);
+  last = 0;                                                     // sofort neu zeichnen
 }
 
-/* ---------- Bedienung ---------- */
-addEventListener("resize", resize);
+function paint(t) {
+  ctx.drawImage(bg, 0, 0);
+  const d = l.getImageData(0, 0, COLS, ROWS).data;
+  const cut = !calm && t - wipeStart < 350 ? ((t - wipeStart) / 350) * COLS : COLS;   // Wisch-Übergang
+  const paths = new Map(), r = pitch * 0.42;
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < Math.min(COLS, cut); x++) {
+    const i = (y * COLS + x) * 4;
+    if (d[i] + d[i + 1] + d[i + 2] <= 200) continue;
+    const key = (d[i] >> 3) << 10 | (d[i + 1] >> 3) << 5 | (d[i + 2] >> 3);
+    let p = paths.get(key);
+    if (!p) paths.set(key, p = { c: `rgb(${d[i]},${d[i + 1]},${d[i + 2]})`, path: new Path2D() });
+    p.path.moveTo(x * pitch + pitch / 2 + r, y * pitch + pitch / 2);
+    p.path.arc(x * pitch + pitch / 2, y * pitch + pitch / 2, r, 0, 7);
+  }
+  for (const { c, path } of paths.values()) { ctx.fillStyle = c; ctx.fill(path); }
+
+  const h = new Date().getHours();                              // Nachtmodus
+  const night = NIGHT.from > NIGHT.to ? (h >= NIGHT.from || h < NIGHT.to) : (h >= NIGHT.from && h < NIGHT.to);
+  const bright = night ? NIGHT.brightness : calm ? DAY_BRIGHTNESS : 1;
+  if (bright < 1) { ctx.fillStyle = `rgba(0,0,0,${1 - bright})`; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+}
+
+/* ---------------- Ablauf & Bedienung ---------------- */
+function next(step = 1, manual = true) {
+  if (!flights.length) return;
+  if (manual) lastManual = performance.now();
+  pick = (pick + step + flights.length) % flights.length;
+  lastSwitch = performance.now(); wipeStart = lastSwitch;
+}
+function toggleDemo() { demo = !demo; pick = 0; flights = []; status = "Lade Daten …"; updateBar(); update(); }
+
+function loop(t) {
+  requestAnimationFrame(loop);
+  if (t - last < (calm ? 1000 : 50)) return;                    // ruhig: 1 Bild/s, sonst ~20
+  last = t;
+  if (autoRotate && !radar && flights.length > 1 && t - lastSwitch > ROTATE_MS) next(1, false);
+  compose(t); paint(t);
+}
+
+let resizeTimer = null;
+const onResize = () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resize, 120); };
+addEventListener("resize", onResize);
+addEventListener("orientationchange", onResize);
+/* ----- Aktionen: Tastatur und Buttons lösen dasselbe aus ----- */
+const root = document.documentElement;
+const canFull = !!(root.requestFullscreen || root.webkitRequestFullscreen) && !navigator.standalone;
+function toggleFullscreen() {
+  const fs = document.fullscreenElement || document.webkitFullscreenElement;
+  if (fs) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  else (root.requestFullscreen || root.webkitRequestFullscreen).call(root)?.catch?.(() => {});
+}
+function act(a) {
+  if (a === "next") next(1);
+  if (a === "prev") next(-1);
+  if (a === "radar") radar = !radar;
+  if (a === "calm") { calm = !calm; autoRotate = !calm; lastSwitch = performance.now(); }
+  if (a === "auto") { autoRotate = !autoRotate; lastSwitch = performance.now(); }
+  if (a === "demo") toggleDemo();
+  if (a === "full") toggleFullscreen();
+  updateBar();
+  const st = states()[a];
+  if (st && a !== "full") toast(`${st[2]}: ${st[1]}`);
+  last = 0;                                      // sofort neu zeichnen
+}
+const bar = document.getElementById("bar");
+const isFull = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
+function states() {
+  return {
+    radar: [radar, radar ? "An" : "Aus", "Radar"],
+    calm:  [calm, calm ? "Ruhig" : "Lebhaft", "Modus"],
+    auto:  [autoRotate, autoRotate ? "An" : "Aus", "Auto-Wechsel"],
+    demo:  [demo, demo ? "An" : "Aus", "Demo"],
+    full:  [isFull(), isFull() ? "An" : "Aus", "Vollbild"],
+  };
+}
+function updateBar() {
+  const st = states();
+  for (const b of bar.querySelectorAll("button")) {
+    const k = b.dataset.act;
+    if (!(k in st)) continue;
+    const [on, label] = st[k];
+    b.classList.toggle("on", on); b.setAttribute("aria-pressed", on);
+    b.querySelector(".v").textContent = label;
+  }
+  bar.querySelector('[data-act="full"]').hidden = !canFull;
+}
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg; el.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 1600);
+}
+document.addEventListener("fullscreenchange", updateBar);
+document.addEventListener("webkitfullscreenchange", updateBar);
+bar.addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (b) { act(b.dataset.act); wakeCursor(); }
+});
 addEventListener("keydown", e => {
-  const k = e.key.toLowerCase();
-  if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
-  if (k === "d") toggleDemo();
-  if (k === "n" && flights.length) { pick = (pick + 1) % flights.length; draw(); }
+  const map = { n: "next", arrowright: "next", arrowleft: "prev", r: "radar", c: "calm", a: "auto", d: "demo", f: "full" };
+  const a = map[e.key.toLowerCase()];
+  if (a) act(a);
 });
-// Touch: kurz tippen = nächstes Flugzeug, lang drücken = Demo an/aus
-let pressTimer = null, longPress = false;
-canvas.addEventListener("pointerdown", () => {
-  longPress = false;
-  pressTimer = setTimeout(() => { longPress = true; toggleDemo(); }, 700);
-});
-canvas.addEventListener("pointerup", () => {
-  clearTimeout(pressTimer);
-  if (!longPress && flights.length) { pick = (pick + 1) % flights.length; draw(); }
+
+// Touch & Maus auf dem Display: tippen = Bedienleiste ein/aus, wischen = vorheriges/nächstes
+let downX = null, downY = null;
+canvas.addEventListener("pointerdown", e => { downX = e.clientX; downY = e.clientY; });
+canvas.addEventListener("pointerup", e => {
   keepAwake();
+  if (downX == null) return;
+  const dx = e.clientX - downX, dy = e.clientY - downY;
+  downX = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) { act(dx < 0 ? "next" : "prev"); return; }
+  if (e.pointerType !== "mouse" && !document.body.classList.contains("idle")) hideControls();
+  else wakeCursor();
 });
 canvas.addEventListener("contextmenu", e => e.preventDefault());
 
-// Bildschirm nicht ausgehen lassen (iPad/Chrome, falls unterstützt)
+// Mauszeiger + Hilfe: sichtbar bei Bewegung, nach 5 s ausgeblendet
+let idleTimer = null;
+function wakeCursor() {
+  document.body.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add("idle"), 5000);
+}
+function hideControls() { clearTimeout(idleTimer); document.body.classList.add("idle"); }
+addEventListener("mousemove", e => { if (e.movementX || e.movementY) wakeCursor(); });
+wakeCursor();
+
+// Bildschirm wach halten (falls unterstützt)
 let wakeLock = null;
 async function keepAwake() {
   try { if (!wakeLock && navigator.wakeLock) { wakeLock = await navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => wakeLock = null); } } catch (e) {}
 }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") keepAwake(); });
-setTimeout(() => document.getElementById("help").style.opacity = 0, 5000);
-
-function toggleDemo() { demo = !demo; pick = 0; flights = []; status = "Lade Daten …"; draw(); update(); }
 
 resize();
+updateBar();
 keepAwake();
-if (USE_GEO) {
-  status = "Suche Standort …"; draw();
-  navigator.geolocation.getCurrentPosition(
-    pos => { LAT = pos.coords.latitude; LON = pos.coords.longitude; update(); },
-    ()  => update(),                       // abgelehnt -> Fallback-Standort
-    { timeout: 8000, maximumAge: 3600000 });
-} else {
+requestAnimationFrame(loop);
+// Standort: URL-Parameter > GPS des Geräts > zuletzt vom Server gemerkter Standort > Fallback.
+// Das iPad bekommt über http://IP:8000 kein GPS – dann übernimmt es den Standort, den der Mac gemeldet hat.
+async function serverLocation() {
+  if (!VIA_PROXY) return;
+  try {
+    const r = await fetch("/api/location");
+    if (r.ok) { const j = await r.json(); if (j.lat != null) { LAT = j.lat; LON = j.lon; } }
+  } catch (e) {}
+}
+async function start() {
+  if (params.has("lat")) return update();
+  status = "Suche Standort …";
+  const pos = USE_GEO && window.isSecureContext ? await new Promise(res =>
+    navigator.geolocation.getCurrentPosition(res, () => res(null), { timeout: 8000, maximumAge: 3600000 })) : null;
+  if (pos) {
+    LAT = pos.coords.latitude; LON = pos.coords.longitude;
+    if (VIA_PROXY) fetch("/api/location", { method: "POST", headers: { "Content-Type": "application/json" },
+                                            body: JSON.stringify({ lat: LAT, lon: LON }) }).catch(() => {});
+  } else await serverLocation();
   update();
 }
+start();
 setInterval(update, POLL_MS);
+}
 </script>
 </body>
 </html>
