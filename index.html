@@ -71,6 +71,9 @@ const ROTATE_MS = 30000;                                       // Auto-Wechsel a
 const HOLD_MS   = 120000;                                      // manuelle Auswahl bleibt 2 min stehen
 const NIGHT     = { from: 22, to: 7, brightness: 0.45 };       // Nachtmodus: gedimmt
 const DAY_BRIGHTNESS = 0.8;                                    // im ruhigen Modus auch tagsüber etwas gedimmt
+// Adresse deines Cloudflare Workers (für GitHub Pages), z. B. "https://flights-api.DEINNAME.workers.dev".
+// Leer lassen, wenn die Seite über server.py auf dem Mac läuft.
+const WORKER_URL = "https://flights-api.alperdaglioglu.workers.dev";
 const C = { white: "#ebebff", amber: "#ffaa1e", green: "#3ce65a", red: "#ff3b3b",
             blue: "#4aa3ff", purple: "#c77dff", grey: "#8a8a99", dim: "#3a7a44", off: "#16161a" };
 /* ============================================================= */
@@ -119,7 +122,8 @@ const dirName = deg => DIRS[Math.round(deg / 45) % 8];
 /* ---------------- Daten ---------------- */
 // Über server.py geladen (Mac: localhost, iPad: http://IP-des-Macs:8000)? Dann holt der Server die Daten.
 // Wird die Seite woanders gehostet, merkt das der erste Abruf und es geht direkt weiter.
-let VIA_PROXY = location.protocol.startsWith("http");
+const API = (params.get("api") ?? WORKER_URL).replace(/\/$/, "");   // "" = derselbe Server (server.py)
+let VIA_PROXY = !!API || location.protocol.startsWith("http");
 const SOURCES = [
   ["adsb.lol",       (la, lo, d) => `https://api.adsb.lol/v2/lat/${la}/lon/${lo}/dist/${d}`],
   ["adsb.fi",        (la, lo, d) => `https://opendata.adsb.fi/api/v2/lat/${la}/lon/${lo}/dist/${d}`],
@@ -130,8 +134,10 @@ let sourceIdx = 0;
 async function fetchAircraft() {
   if (VIA_PROXY) {
     let r, j;
-    try { r = await fetch(`/api/aircraft?lat=${LAT}&lon=${LON}&dist=${RADIUS_NM}`); j = await r.json(); }
+    try { r = await fetch(`${API}/api/aircraft?lat=${LAT}&lon=${LON}&dist=${RADIUS_NM}`); j = await r.json(); }
     catch (e) { r = null; }
+    if (API && !r) throw new Error("Worker nicht erreichbar");
+    if (API && !r.ok && r.status !== 502) throw new Error(j?.error ? `Worker: ${j.error}` : `Worker: HTTP ${r.status}`);
     if (r && (r.ok || r.status === 502)) {
       if (!r.ok) throw new Error(j.error || "Server " + r.status);
       return j.ac ?? [];
@@ -156,7 +162,7 @@ async function lookupRoute(cs) {
   if (cs in routeCache) return routeCache[cs];
   routeCache[cs] = { route: null, airline: null };
   try {
-    const r = await fetch(VIA_PROXY ? `/api/route/${encodeURIComponent(cs)}` : `https://api.adsbdb.com/v0/callsign/${cs}`);
+    const r = await fetch(VIA_PROXY ? `${API}/api/route/${encodeURIComponent(cs)}` : `https://api.adsbdb.com/v0/callsign/${cs}`);
     if (r.ok) {
       const fr = (await r.json()).response.flightroute;
       const code = ap => ap?.iata_code || ap?.icao_code || null;
@@ -173,7 +179,7 @@ async function lookupType(hex) {
   if (hex in infoCache) return;
   infoCache[hex] = null;
   try {
-    const r = await fetch(VIA_PROXY ? `/api/aircraft-info/${hex}` : `https://api.adsbdb.com/v0/aircraft/${hex}`);
+    const r = await fetch(VIA_PROXY ? `${API}/api/aircraft-info/${hex}` : `https://api.adsbdb.com/v0/aircraft/${hex}`);
     if (r.ok) {
       const a = (await r.json()).response.aircraft;
       const maker = (a.manufacturer || "").replace(/^the\s+/i, "").split(/\s+/)[0];
@@ -214,7 +220,7 @@ async function update() {
   } catch (e) {
     console.error(e);
     flights = [];
-    status = `Keine Verbindung|${String(e.message).slice(0, 22)}|D = Demo-Modus`;
+    status = `Keine Verbindung|${String(e.message).slice(0, 40)}|D = Demo-Modus`;
   }
 }
 
@@ -584,7 +590,7 @@ requestAnimationFrame(loop);
 // Standort: URL-Parameter > GPS des Geräts > zuletzt vom Server gemerkter Standort > Fallback.
 // Das iPad bekommt über http://IP:8000 kein GPS – dann übernimmt es den Standort, den der Mac gemeldet hat.
 async function serverLocation() {
-  if (!VIA_PROXY) return;
+  if (!VIA_PROXY || API) return;
   try {
     const r = await fetch("/api/location");
     if (r.ok) { const j = await r.json(); if (j.lat != null) { LAT = j.lat; LON = j.lon; } }
@@ -597,7 +603,7 @@ async function start() {
     navigator.geolocation.getCurrentPosition(res, () => res(null), { timeout: 8000, maximumAge: 3600000 })) : null;
   if (pos) {
     LAT = pos.coords.latitude; LON = pos.coords.longitude;
-    if (VIA_PROXY) fetch("/api/location", { method: "POST", headers: { "Content-Type": "application/json" },
+    if (VIA_PROXY && !API) fetch("/api/location", { method: "POST", headers: { "Content-Type": "application/json" },
                                             body: JSON.stringify({ lat: LAT, lon: LON }) }).catch(() => {});
   } else await serverLocation();
   update();
